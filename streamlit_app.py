@@ -1,123 +1,125 @@
 """
-Streamlit demo app for the attention-lapse source mapper. Two modes:
 
-  1. Synthetic Data -- generates simulated EEG matching the statistical
-     shape of what the real earpiece+headpiece hardware will eventually
-     produce (same channel count, same sampling rate, same noise
-     characteristics), pushes it through the full pipeline, and reports
-     localization accuracy against the known ground truth. This is how
-     you validate the math and demo the concept before any hardware exists.
+Two modes:
+  1. Synthetic Data -- generates simulated EEG, runs it through the full
+     pipeline, shows results.
+  2. Upload Your Own Data -- upload a CSV, runs it through the same
+     pipeline.
 
-  2. Upload Your Own Data -- upload a CSV of real or pre-recorded EEG
-     (e.g. from an existing EEG dataset, or a bench-test recording once
-     you have early hardware) and run it through the same pipeline.
-
-Run with:
-    streamlit run streamlit_app.py
-
-Requires the offline head model + inverse operator to already be built
-(see headmodel_build/README instructions) -- this app does NOT rebuild
-those on the fly, since that requires downloading the fsaverage template
-and can take several minutes.
+Note: the 3D source localization step (the T @ V matrix multiply) needs a
+precomputed T_matrix.npy + forward_solution-fwd.fif, which require MNE and
+an internet-connected build step (see the original multi-file repo's
+headmodel_build/ scripts). Without those two files present, this app still
+runs fully for preprocessing + lapse detection, and shows clear setup
+instructions for the localization step instead of crashing.
 """
 
 import os
-import sys
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
-
-sys.path.insert(0, os.path.dirname(__file__))
-
-from headmodel_build.electrode_layout import ALL_CHANNEL_NAMES
-from pipeline.preprocessing import RealtimePreprocessor
-
-OUT_DIR = os.path.join(os.path.dirname(__file__), "headmodel_build", "output")
-SFREQ_DEFAULT = 250
+from scipy.signal import butter, sosfilt, iirnotch, tf2sos, welch
 
 st.set_page_config(page_title="Attention Lapse Source Mapper", layout="wide")
 st.title("Attention Lapse Source Mapper -- Demo")
 
+SFREQ_DEFAULT = 250
 
-# ---------- Shared helpers ----------
+# ============================================================
+# Inlined from headmodel_build/electrode_layout.py
+# ============================================================
 
-@st.cache_resource
-def load_forward_and_inverse():
-    """
-    Loads the precomputed forward solution and T matrix. Returns None,
-    None if they haven't been built yet -- callers must handle that and
-    show setup instructions instead of crashing.
-    """
-    fwd_path = os.path.join(OUT_DIR, "forward_solution-fwd.fif")
-    T_path = os.path.join(OUT_DIR, "T_matrix.npy")
-
-    if not (os.path.exists(fwd_path) and os.path.exists(T_path)):
-        return None, None
-
-    import mne
-    fwd = mne.read_forward_solution(fwd_path)
-    fwd = mne.convert_forward_solution(fwd, surf_ori=True, force_fixed=True)
-    T = np.load(T_path)
-    return fwd, T
+HEADPIECE_CHANNELS = [
+    "Fp1", "Fp2", "F7", "F8", "T7", "T8", "C3", "C4", "P3", "P4", "O1", "O2",
+]
+EARPIECE_CHANNELS = [
+    "L_concha", "L_canal", "L_mastoid", "L_ref",
+    "R_concha", "R_canal", "R_mastoid", "R_ref",
+]
+ALL_CHANNEL_NAMES = HEADPIECE_CHANNELS + EARPIECE_CHANNELS
+LAPSE_DETECTOR_CHANNELS = ["L_concha", "L_canal", "R_concha", "R_canal", "T7", "T8"]
 
 
-def show_setup_instructions():
-    st.warning(
-        "Head model / inverse operator not found yet. Before this app can "
-        "run real localization, you need to build them once (requires "
-        "internet access, downloads the fsaverage template, takes a few "
-        "minutes):"
-    )
-    st.code(
-        "cd headmodel_build\n"
-        "python build_forward_model.py\n"
-        "python build_inverse_operator.py --lambda_reg 0.05",
-        language="bash",
-    )
-    st.info(
-        "Until then, you can still explore the Synthetic Data tab's "
-        "waveform generation below -- just the localization step needs "
-        "those files."
-    )
+# ============================================================
+# Inlined from pipeline/preprocessing.py
+# ============================================================
+
+class RealtimePreprocessor:
+    def __init__(self, sfreq, ch_names, bandpass=(1.0, 40.0), notch_freq=50.0,
+                 artifact_amplitude_uv=150.0, artifact_gradient_uv=40.0):
+        self.sfreq = sfreq
+        self.ch_names = ch_names
+        self.artifact_amplitude_uv = artifact_amplitude_uv
+        self.artifact_gradient_uv = artifact_gradient_uv
+
+        nyq = sfreq / 2.0
+        low, high = bandpass
+        self.bp_sos = butter(4, [low / nyq, high / nyq], btype="band", output="sos")
+
+        b, a = iirnotch(notch_freq / nyq, Q=30.0)
+        self.notch_sos = tf2sos(b, a)
+
+    def filter_window(self, window):
+        filtered = sosfilt(self.bp_sos, window, axis=1)
+        filtered = sosfilt(self.notch_sos, filtered, axis=1)
+        return filtered
+
+    def flag_artifacts(self, window):
+        amplitude_bad = np.max(np.abs(window), axis=1) > self.artifact_amplitude_uv
+        gradient = np.max(np.abs(np.diff(window, axis=1)), axis=1)
+        gradient_bad = gradient > self.artifact_gradient_uv
+        return amplitude_bad | gradient_bad
+
+    def process(self, window):
+        bad_mask = self.flag_artifacts(window)
+        filtered = self.filter_window(window)
+        return filtered, bad_mask
 
 
-def render_2d_source_map(J, src, title):
-    positions = np.vstack([s["rr"][s["vertno"]] for s in src])
-    x, y = positions[:, 0], positions[:, 1]
-    fig, ax = plt.subplots(figsize=(5, 5))
-    sc = ax.scatter(x, y, c=np.abs(J), cmap="hot", s=6)
-    ax.set_title(title)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    fig.colorbar(sc, ax=ax, label="|source activity| (a.u.)")
-    return fig
+# ============================================================
+# Inlined from pipeline/lapse_detector.py (feature extraction only --
+# the classifier itself is trained separately, see notes in the app UI)
+# ============================================================
+
+THETA_BAND = (4, 8)
+ALPHA_BAND = (8, 13)
+BETA_BAND = (13, 30)
 
 
-# ---------- Synthetic data generator ----------
+def band_power(window, sfreq, band):
+    freqs, psd = welch(window, fs=sfreq, nperseg=min(256, window.shape[1]), axis=1)
+    band_mask = (freqs >= band[0]) & (freqs <= band[1])
+    return psd[:, band_mask].mean(axis=1)
+
+
+def extract_features(window, sfreq):
+    theta = band_power(window, sfreq, THETA_BAND)
+    alpha = band_power(window, sfreq, ALPHA_BAND)
+    beta = band_power(window, sfreq, BETA_BAND)
+    theta_alpha_ratio = theta / np.clip(alpha, 1e-12, None)
+    return np.concatenate([theta, alpha, beta, theta_alpha_ratio])
+
+
+# ============================================================
+# Synthetic data generator
+# ============================================================
 
 def generate_synthetic_window(n_channels, n_samples, sfreq, lapse_active,
                                noise_uv=8.0, seed=None):
     """
-    Generates one window of synthetic multi-channel EEG that mimics real
-    signal statistics closely enough to be a meaningful pipeline test:
-      - 1/f-ish pink-noise-like background (real EEG power falls off with
-        frequency, not flat white noise)
-      - an alpha rhythm (8-13 Hz) present at moderate amplitude
-      - a theta rhythm (4-8 Hz) that INCREASES in relative power when
-        lapse_active=True, since rising theta/alpha ratio is the marker
-        lapse_detector.py's features are built around
-      - additive sensor noise at a level comparable to a real dry-
-        electrode recording
-    Returns array shape (n_channels, n_samples), values in microvolts.
+    Generates one window of synthetic multi-channel EEG matching the rough
+    statistics of real EEG: 1/f-ish background, an alpha rhythm, and a
+    theta rhythm that rises when lapse_active=True (the classic
+    vigilance-drop marker this pipeline's features are built around).
+    Returns shape (n_channels, n_samples), values in microvolts.
     """
     rng = np.random.default_rng(seed)
     t = np.arange(n_samples) / sfreq
 
     window = np.zeros((n_channels, n_samples))
     for ch in range(n_channels):
-        # Pink-ish background: sum of a few random-phase low freq components
         background = sum(
             rng.uniform(0.5, 2.0) * np.sin(2 * np.pi * f * t + rng.uniform(0, 2 * np.pi))
             for f in [2, 6, 10, 18, 25]
@@ -134,21 +136,66 @@ def generate_synthetic_window(n_channels, n_samples, sfreq, lapse_active,
     return window
 
 
-# ---------- Tabs ----------
+# ============================================================
+# Optional MNE-based source localization -- lazy-loaded, app works
+# without it (just skips the 3D map and shows setup instructions instead)
+# ============================================================
+
+@st.cache_resource
+def load_forward_and_inverse():
+    fwd_path = "headmodel_build/output/forward_solution-fwd.fif"
+    T_path = "headmodel_build/output/T_matrix.npy"
+
+    if not (os.path.exists(fwd_path) and os.path.exists(T_path)):
+        return None, None
+
+    try:
+        import mne
+    except ImportError:
+        return None, None
+
+    fwd = mne.read_forward_solution(fwd_path)
+    fwd = mne.convert_forward_solution(fwd, surf_ori=True, force_fixed=True)
+    T = np.load(T_path)
+    return fwd, T
+
+
+def show_setup_instructions():
+    st.info(
+        "Source localization (the 3D cortical map) needs a precomputed "
+        "head model, which isn't present in this deployment yet -- that "
+        "requires MNE-Python and an internet-connected offline build step "
+        "run once on your own machine. Preprocessing and lapse detection "
+        "above work fully without it."
+    )
+
+
+def render_2d_source_map(J, src, title):
+    positions = np.vstack([s["rr"][s["vertno"]] for s in src])
+    x, y = positions[:, 0], positions[:, 1]
+    fig, ax = plt.subplots(figsize=(5, 5))
+    sc = ax.scatter(x, y, c=np.abs(J), cmap="hot", s=6)
+    ax.set_title(title)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    fig.colorbar(sc, ax=ax, label="|source activity| (a.u.)")
+    return fig
+
+
+# ============================================================
+# Tabs
+# ============================================================
 
 tab_synthetic, tab_upload = st.tabs(["Synthetic Data", "Upload Your Own Data"])
 
 
 with tab_synthetic:
-    st.header("Generate synthetic EEG and run the full pipeline")
+    st.header("Generate synthetic EEG and run the pipeline")
     st.caption(
-        "This generates data matching the shape and rough statistics of "
-        "what the real earpiece+headpiece hardware will produce -- same "
-        "20 channels, same sampling rate, comparable noise level -- so you "
-        "can validate the pipeline end-to-end before hardware exists. It "
-        "is NOT a substitute for validating against real recordings once "
-        "you have hardware; treat it as a pipeline sanity check, not proof "
-        "of real-world accuracy."
+        "Generates data matching the shape/statistics of the planned "
+        "hardware (20 channels, comparable noise level) so the pipeline "
+        "can be validated before hardware exists. Not a substitute for "
+        "validating against real recordings once hardware is available."
     )
 
     col1, col2, col3 = st.columns(3)
@@ -187,7 +234,6 @@ with tab_synthetic:
         st.write(f"Channels flagged as artifact-contaminated: "
                  f"{[ALL_CHANNEL_NAMES[i] for i in np.where(bad_mask)[0]] or 'none'}")
 
-        from pipeline.lapse_detector import extract_features, THETA_BAND, ALPHA_BAND
         theta_power = np.mean(extract_features(filtered, sfreq)[:n_channels])
         st.write(f"Mean theta-band power across channels: {theta_power:.2f} "
                  f"({'elevated -- consistent with simulated lapse' if lapse_active else 'baseline'})")
@@ -205,7 +251,6 @@ with tab_synthetic:
                 title="Estimated source activity" + (" (lapse)" if lapse_active else " (baseline)")
             )
             st.pyplot(fig2)
-
             top_idx = np.argsort(np.abs(J))[::-1][:3]
             st.write(f"Top 3 peak source vertex indices: {top_idx.tolist()}")
 
@@ -213,11 +258,9 @@ with tab_synthetic:
 with tab_upload:
     st.header("Upload your own EEG data (CSV)")
     st.caption(
-        "Expected format: one column per channel, one row per time sample. "
-        "Column headers should match your electrode layout channel names "
-        "where possible (see headmodel_build/electrode_layout.py) -- "
-        "channels with unrecognized names will be dropped with a warning "
-        "rather than crashing the run."
+        "One column per channel, one row per time sample. Column headers "
+        "should match channel names above where possible -- unrecognized "
+        "columns are dropped with a warning rather than crashing the run."
     )
 
     uploaded_file = st.file_uploader("Upload CSV", type=["csv"])
@@ -239,10 +282,10 @@ with tab_upload:
             st.error(
                 "Fewer than 3 recognized channels -- can't run meaningful "
                 "source localization. Check your CSV column headers match "
-                "headmodel_build/electrode_layout.py channel names."
+                "the channel names listed above."
             )
         else:
-            window = df[matched_cols].to_numpy().T  # (n_channels, n_samples)
+            window = df[matched_cols].to_numpy().T
 
             if st.button("Run pipeline on uploaded data", type="primary"):
                 preprocessor = RealtimePreprocessor(sfreq=upload_sfreq, ch_names=matched_cols)
@@ -265,11 +308,8 @@ with tab_upload:
                 if len(matched_cols) < len(ALL_CHANNEL_NAMES):
                     st.warning(
                         f"Only {len(matched_cols)}/{len(ALL_CHANNEL_NAMES)} "
-                        "channels present -- the precomputed T matrix expects "
-                        "all channels. Missing channels will be zero-filled, "
-                        "which will bias the estimate. For accurate results, "
-                        "rebuild the inverse operator for your actual "
-                        "available channel subset."
+                        "channels present -- missing channels will be "
+                        "zero-filled, which biases the estimate."
                     )
                 fwd, T = load_forward_and_inverse()
                 if fwd is None:
@@ -284,6 +324,5 @@ with tab_upload:
                     src = fwd["src"]
                     fig2 = render_2d_source_map(J, src, title="Estimated source activity")
                     st.pyplot(fig2)
-
                     top_idx = np.argsort(np.abs(J))[::-1][:3]
                     st.write(f"Top 3 peak source vertex indices: {top_idx.tolist()}")
